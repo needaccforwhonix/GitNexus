@@ -33,6 +33,42 @@ const mkScope = (id: ScopeId, filePath: string): Scope => ({
   typeBindings: new Map(),
 });
 
+describe('exclusive wildcard order independence', () => {
+  it.each([
+    ['Variable', undefined, 'a:x', []],
+    ['Function', true, undefined, ['a:x', 'b:x']],
+  ] as const)('selects stable %s evidence with three owners', (kind, marked, owner, witnesses) => {
+    const sources = ['c', 'b', 'a'].map((file) =>
+      mkFile(file, {
+        localDefs: [def(file + ':x', file, kind, 'x', marked)],
+      }),
+    );
+    const barrel = mkFile('barrel', {
+      parsedImports: sources.map((file) => ({ kind: 'wildcard', targetRaw: file.filePath })),
+    });
+    const other = mkFile('other', { parsedImports: [{ kind: 'wildcard', targetRaw: 'a' }] });
+    const consumer = mkFile('consumer', {
+      parsedImports: [{ kind: 'named', localName: 'x', importedName: 'x', targetRaw: 'barrel' }],
+    });
+    for (const ordering of [
+      [barrel, other],
+      [other, barrel],
+    ]) {
+      const result = finalizeScopeModel([...ordering, ...sources, consumer], {
+        hooks: {
+          resolveImportTarget: (name) => name,
+          namedImportsBindTopLevelOnly: true,
+          wildcardCollisionIsAmbiguous: true,
+        },
+      });
+      expect(result.imports.edgesAt(consumer.moduleScope)?.[0].targetDefId).toBe(owner);
+      expect(
+        result.stats.ambiguousWildcardExports.flatMap((conflict) => conflict.candidateDefIds),
+      ).toEqual(witnesses);
+    }
+  });
+});
+
 const mkFile = (filePath: string, overrides: Partial<ParsedFile> = {}): ParsedFile => ({
   filePath,
   moduleScope: `scope:${filePath}#module`,
@@ -77,12 +113,35 @@ function run(aDefs: SymbolDefinition[], bDefs: SymbolDefinition[], name: string)
     },
   });
   return {
-    edge: out.imports.get(c.moduleScope)?.[0],
+    edge: out.imports.edgesAt(c.moduleScope)?.[0],
     ambiguous: out.stats.ambiguousWildcardExports,
   };
 }
 
 describe('export * collisions with export evidence', () => {
+  it('preserves the declaration on an exports-only edge without exclusive wildcard linking', () => {
+    const leaf = mkFile('leaf', {
+      localDefs: [def('leaf:helper', 'leaf', 'Function', 'helper', true)],
+    });
+    const barrel = mkFile('barrel', {
+      parsedImports: [
+        {
+          kind: 'reexport',
+          localName: 'publicHelper',
+          importedName: 'helper',
+          targetRaw: 'leaf',
+          exportsOnly: true,
+        },
+      ],
+    });
+    const out = finalizeScopeModel([leaf, barrel], {
+      hooks: { resolveImportTarget: (name) => name },
+    });
+    const edge = out.imports.edgesAt(barrel.moduleScope)?.[0];
+    expect(edge?.targetDefId).toBe('leaf:helper');
+    expect(edge?.linkStatus).toBeUndefined();
+  });
+
   it('refuses conflicting named re-exports without reporting an export-star collision', () => {
     const a = mkFile('a.ts', { localDefs: [def('a:alpha', 'a.ts', 'Function', 'alpha', true)] });
     const b = mkFile('b.ts', { localDefs: [def('b:alpha', 'b.ts', 'Function', 'alpha', true)] });
@@ -116,7 +175,7 @@ describe('export * collisions with export evidence', () => {
         wildcardCollisionIsAmbiguous: true,
       },
     });
-    expect(out.imports.get(caller.moduleScope)?.[0]?.linkStatus).toBe('unresolved');
+    expect(out.imports.edgesAt(caller.moduleScope)?.[0]?.linkStatus).toBe('unresolved');
     expect(out.stats.ambiguousWildcardExports).toEqual([]);
   });
 
@@ -203,7 +262,7 @@ describe('export * collisions with export evidence', () => {
           },
         },
       );
-      const edge = out.imports.get(c.moduleScope)?.[0];
+      const edge = out.imports.edgesAt(c.moduleScope)?.[0];
       expect(edge?.linkStatus).toBe('unresolved');
       expect(out.stats.ambiguousWildcardExports.map((x) => x.name)).toEqual(['clash']);
     }
@@ -224,5 +283,54 @@ describe('export * collisions with export evidence', () => {
     );
     expect(vars.ambiguous).toEqual([]);
     expect(vars.edge?.targetDefId).toBe('def:a.alpha');
+  });
+});
+
+/**
+ * A provider that keeps namespaces apart (`wildcardCollisionNamespaces`) refuses
+ * a wildcard collision only in the namespace it happens in: `x` collides as a
+ * value (v1, v2) but stays an unambiguous type (t), and the barrel's re-export
+ * closure must still carry that type to a wildcard importer.
+ */
+describe('wildcard collisions confined to their namespace', () => {
+  const byKind = (d: SymbolDefinition): readonly string[] =>
+    d.type === 'Class' ? ['type'] : ['value'];
+
+  function throughBarrel(namespaces?: (d: SymbolDefinition) => readonly string[]) {
+    const sources = [
+      mkFile('v1', { localDefs: [def('v1:x', 'v1', 'Function', 'x')] }),
+      mkFile('v2', { localDefs: [def('v2:x', 'v2', 'Function', 'x')] }),
+      mkFile('t', { localDefs: [def('t:x', 't', 'Class', 'x')] }),
+    ];
+    const barrel = mkFile('barrel', {
+      parsedImports: sources.map((file) => ({ kind: 'wildcard', targetRaw: file.filePath })),
+    });
+    const consumer = mkFile('consumer', {
+      parsedImports: [{ kind: 'wildcard', targetRaw: 'barrel' }],
+    });
+    const out = finalizeScopeModel([...sources, barrel, consumer], {
+      hooks: {
+        resolveImportTarget: (targetRaw) => targetRaw,
+        wildcardCollisionIsAmbiguous: true,
+        filterWildcardNames: (_scope, names) => names,
+        wildcardCollisionNamespaces: namespaces,
+      },
+    });
+    return {
+      bound: (out.imports.edgesAt(consumer.moduleScope) ?? []).map((edge) => edge.targetDefId),
+      refused: out.stats.ambiguousWildcardExports.map((x) => [x.name, [...x.candidateDefIds]]),
+    };
+  }
+
+  it('republishes the unambiguous type while refusing the colliding values', () => {
+    const { bound, refused } = throughBarrel(byKind);
+    expect(bound).toEqual(['t:x']);
+    expect(refused).toEqual([['x', ['v1:x', 'v2:x']]]);
+  });
+
+  it('without namespaces, refuses the name whole, as before', () => {
+    const { bound, refused } = throughBarrel();
+    expect(bound).toEqual([undefined]);
+    expect(refused).toEqual([['x', ['v1:x', 'v2:x', 't:x']]]);
   });
 });

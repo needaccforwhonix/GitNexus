@@ -30,6 +30,12 @@
 
 > Per-repo read-only tools take an optional `repo` parameter. Omit it when only one repo is indexed, an MCP default is configured, or the GitNexus process cwd is inside a registered path without crossing into an unindexed nested Git checkout; otherwise pass it explicitly. Mutating tools require `repo` when multiple repos are indexed and no MCP default exists. Per-repo tools also take an optional `branch` for indexes pinned with `gitnexus analyze --branch`, except `read_file` and `grep`, which read the checkout and do not accept `branch`. Omitting `branch` queries the workspace index, which follows your checked-out working tree — switching branches and re-running `gitnexus analyze` updates it incrementally. `explain` and `pdg_query` need an index built with `gitnexus analyze --pdg`.
 
+### Repository discovery
+
+`list_repos` returns a page of visible repositories. When `pagination.hasMore` is true, pass `pagination.nextOffset` as the next call's `offset`. Under an MCP allowlist, page totals and sibling lists include only allowed repositories. An allowed sibling can appear on a different page.
+
+Discovery skips Git freshness checks and returns `staleness.status` as `unknown`. Read `gitnexus://repo/{name}/context` to check a selected index against its checkout. The listing's `lastCommit` identifies the indexed commit.
+
 ### AdonisJS taint coverage
 
 The TypeScript/JavaScript model recognizes directly assigned or destructured results of `input`, `qs`,
@@ -130,7 +136,7 @@ The default repository must resolve to an allowed repository. Invalid, ambiguous
 
 ## MCP response budgets
 
-Prefer explicit response filters before a byte cutoff. Single-repository MCP
+Prefer explicit response filters before a token budget. Single-repository MCP
 `query` and `context` accept `response_sections`: choose query sections
 (`processes`, `process_symbols`, `definitions`) or context sections (`incoming`,
 `outgoing`, `processes`, `chain`, `routes`, `typed_properties`). Context always
@@ -146,7 +152,9 @@ data; omission does not mean absence. Remove filters for a broader view. For
 impact, existing `summaryOnly`, `limit` and `offset` already provide focused views.
 Omitting these filters preserves the existing response.
 
-The `query`, `context`, and `impact` tools accept an optional positive-integer `maxTokens` argument. It bounds the complete formatted MCP response, including hints and error text, using a deterministic four-UTF-8-bytes-per-token estimate. For `query` and `context`, truncation ends the response with `…` and preserves valid UTF-8.
+The `query`, `context`, and `impact` tools accept an optional positive-integer `maxTokens` argument. It bounds the complete formatted MCP response, including hints and error text, using a deterministic four-UTF-8-bytes-per-token estimate.
+
+For `query` and `context`, every list keeps the same number of leading items, the most that fit: query `processes`, `process_symbols`, `definitions` and, for `@group`, `results`, plus each flow's `routes` and `chain`; context `incoming`/`outgoing` categories, `processes`, `chain` layers, `routes`, `typed_properties`, ambiguous `candidates` and, for `@group`, member `results` and each member's lists. Query keeps only the `process_symbols` of flows it still shows, and each shown flow's `symbol_count` counts its rows that remain. Identity, status, warnings, `graph_integrity` and `staleness` are never trimmed. `trimmedForBudget.lists` records `shown` and `total` for each shortened list. If no trimmed view fits, the tool returns a JSON error with MCP `isError: true`, as `impact` does. Plain-text results and backend error text are still cut at the byte limit and end with `…`.
 
 Set `GITNEXUS_MCP_DEFAULT_MAX_TOKENS` to apply the budget when callers do not send `maxTokens`. An explicit tool argument takes precedence. Leaving both unset disables token budgeting. The estimate is not an exact model-specific tokenizer limit.
 
@@ -164,7 +172,7 @@ impact({target: "UserService", direction: "upstream", minConfidence: 0.8})
 TARGET: Class UserService (src/services/user.ts)
 
 UPSTREAM (what depends on this):
-  Depth 1 (WILL BREAK):
+  Depth 1 (DIRECT — REVIEW FIRST):
     handleLogin [CALLS 90%] -> src/api/auth.ts:45
     handleRegister [CALLS 90%] -> src/api/auth.ts:78
     UserController [CALLS 85%] -> src/controllers/user.ts:12
@@ -208,6 +216,53 @@ definitions:
     type: Interface
     filePath: src/types/auth.ts
 ```
+
+### Search several repositories
+
+Pass `query.repo` a list of 1–10 indexed repository names or paths:
+
+```js
+query({
+  search_query: 'authentication middleware',
+  repo: ['web-client', 'auth-service', '/work/shared-types'],
+  limit: 10,
+  include_content: true,
+});
+```
+
+Array mode returns `repos`, `processes`, `process_symbols`, `definitions`,
+`per_repo`, and `partial`, even for a one-element list. Each result row carries
+`_repo`, the canonical checkout path. Symbol and process IDs remain local to their
+repository: join attachments using both `_repo` and `process_id`. A process's
+`chain` belongs to that same repository. Follow up on a symbol with
+`context({uid: row.id, repo: row._repo})`.
+
+- Results merge by local rank, with deterministic ties by repository path and ID.
+  `limit` caps processes across the entire response; definitions are capped at 20.
+  `max_symbols` still applies to each process.
+- Source previews share one 16,000-character budget across the aggregate, appear
+  once per repository/symbol pair, and retain `content_truncated` when incomplete.
+  Repositories whose retention policy excludes source do not return previews.
+- `per_repo` preserves each member's warnings, errors, timing, content availability,
+  staleness, and candidate/returned counts. There is no aggregate staleness value.
+  `partial: true` means at least one member failed or returned degraded evidence.
+  Successful peers remain available; if every member fails, the response has a
+  top-level error. Corrupt symbol identity fails the entire aggregate with recovery
+  guidance.
+- `response_sections` filters the combined data sections while retaining repository
+  metadata. `maxTokens` applies once to the complete formatted response and trims
+  lists as for single-repository queries (see `trimmedForBudget`).
+
+The full list is validated and authorized before searching. Aliases of the same
+checkout are searched once; separate checkouts remain separate even if they share
+an index. At most four member searches run concurrently. A supplied `branch` must
+resolve for every member before any search starts. Explicit lists override MCP
+defaults and work in MCP read-only mode, subject to the server's repository allowlist.
+
+Arrays cannot contain `@group` selectors and are supported only by `query` and its
+legacy `search` alias. Other tools still take one repository. Scalar and omitted
+selectors keep their existing behavior; no repository-group configuration is needed
+for an explicit list.
 
 ### Context (360-degree Symbol View)
 

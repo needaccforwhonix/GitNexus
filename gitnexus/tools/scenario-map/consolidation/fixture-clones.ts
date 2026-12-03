@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -58,12 +58,15 @@ export async function runFixtureClones(
   if (Object.keys(sources).length === 0)
     return {
       tool: 'jscpd',
-      version: '5.4.2 (not run: no captured sources)',
+      version: '5.4.3 (not run: no captured sources)',
       sourceCount: 0,
       clones: [],
     };
   mkdirSync(outDir, { recursive: true });
-  const root = mkdtempSync(path.join(outDir, 'sources-'));
+  // jscpd reports canonical file paths, so canonicalize the root it is
+  // compared against: an outDir under a symlink (macOS /var -> /private/var)
+  // otherwise resolves every clone outside the root and rejects its span.
+  const root = realpathSync(mkdtempSync(path.join(outDir, 'sources-')));
   for (const [key, files] of Object.entries(sources)) {
     if (!/^[a-f0-9]{40}$/.test(key)) throw new Error('invalid fixture source key');
     for (const [file, content] of files) {

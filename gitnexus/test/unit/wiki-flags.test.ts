@@ -840,7 +840,7 @@ describe('wikiCommand --retries validation', () => {
   );
 });
 
-describe('wikiCommand --timeout mapping', () => {
+describe('wikiCommand option mapping and validation', () => {
   const originalExitCode = process.exitCode;
 
   beforeEach(() => {
@@ -861,6 +861,7 @@ describe('wikiCommand --timeout mapping', () => {
 
   async function loadWikiCommandHarness() {
     let capturedConfig: Record<string, unknown> | undefined;
+    let capturedOptions: Record<string, unknown> | undefined;
     const resolveLLMConfig = vi.fn().mockImplementation((overrides = {}) =>
       Promise.resolve({
         apiKey: 'sk-test',
@@ -874,8 +875,9 @@ describe('wikiCommand --timeout mapping', () => {
     );
     const generatorCtor = vi
       .fn()
-      .mockImplementation(function (_repoPath, _storagePath, _lbugPath, config) {
+      .mockImplementation(function (_repoPath, _storagePath, _lbugPath, config, options) {
         capturedConfig = config;
+        capturedOptions = options;
         return {
           run: vi.fn().mockResolvedValue({ mode: 'up-to-date', pagesGenerated: 0 }),
         };
@@ -929,6 +931,7 @@ describe('wikiCommand --timeout mapping', () => {
       generatorCtor,
       consoleSpy,
       getCapturedConfig: () => capturedConfig,
+      getCapturedOptions: () => capturedOptions,
       resolveLLMConfig,
     };
   }
@@ -960,6 +963,31 @@ describe('wikiCommand --timeout mapping', () => {
     expect(harness.getCapturedConfig()?.maxAttempts).toBe(5);
   });
 
+  it.each(['0', '-1', 'abc', '2x', '1.5'])(
+    'rejects invalid --concurrency value %s before starting generation',
+    async (concurrency) => {
+      const harness = await loadWikiCommandHarness();
+
+      await harness.wikiCommand('/tmp/repo', { concurrency });
+
+      expect(process.exitCode).toBe(1);
+      expect(harness.generatorCtor).not.toHaveBeenCalled();
+      expect(harness.resolveLLMConfig).not.toHaveBeenCalled();
+      expect(harness.consoleSpy).toHaveBeenCalledWith(
+        '  Error: --concurrency must be a positive integer\n',
+      );
+    },
+  );
+
+  it('maps --concurrency to WikiGenerator options', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { concurrency: '3' });
+
+    expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
+    expect(harness.getCapturedOptions()?.concurrency).toBe(3);
+  });
+
   it('passes --max-completion-tokens through to the LLM config', async () => {
     const harness = await loadWikiCommandHarness();
 
@@ -970,6 +998,25 @@ describe('wikiCommand --timeout mapping', () => {
     );
     expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
     expect(harness.getCapturedConfig()?.maxTokens).toBe(131072);
+  });
+
+  it('passes --context-window through to the LLM config', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { contextWindow: '131072' });
+
+    expect(harness.resolveLLMConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ contextWindow: 131072 }),
+    );
+  });
+
+  it('rejects a non-integer --context-window value before starting generation', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { contextWindow: 'abc' });
+
+    expect(harness.generatorCtor).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
   });
 
   it.each([false, true])(
@@ -2083,8 +2130,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
 
   it('throws an actionable error when commit matches but lang differs', async () => {
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockReturnValue('abc123\n'),
-      execFileSync: vi.fn(),
+      execFileSync: vi.fn().mockReturnValue('abc123\n'),
     }));
 
     const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
@@ -2117,8 +2163,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
 
   it('returns up-to-date when commit and lang both match', async () => {
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockReturnValue('abc123\n'),
-      execFileSync: vi.fn(),
+      execFileSync: vi.fn().mockReturnValue('abc123\n'),
     }));
 
     const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
@@ -2151,8 +2196,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
 
   it('returns up-to-date for legacy meta without lang field when no --lang given', async () => {
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockReturnValue('abc123\n'),
-      execFileSync: vi.fn(),
+      execFileSync: vi.fn().mockReturnValue('abc123\n'),
     }));
 
     const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
@@ -2211,10 +2255,9 @@ describe('WikiGenerator grouping prompt isolation', () => {
     }));
 
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockImplementation(() => {
+      execFileSync: vi.fn().mockImplementation(() => {
         throw new Error('not a git repo');
       }),
-      execFileSync: vi.fn(),
     }));
 
     const llmClient = await import('../../src/core/wiki/llm-client.js');

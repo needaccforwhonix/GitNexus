@@ -129,7 +129,7 @@ export const en = {
   'tool.usage.impact':
     'Usage: gitnexus impact <symbol_name> [--uid <uid>] [--file <path>] [--kind <kind>] [--direction upstream|downstream]',
   'tool.usage.trace':
-    'Usage: gitnexus trace <from> <to> [-f|--file <path>] [--from-file <path>] [--to-file <path>] [--from-uid <uid>] [--to-uid <uid>] [--depth <n>]',
+    'Usage: gitnexus trace [from] [to] [-f|--file <path>] [--from-file <path>] [--to-file <path>] [--from-uid <uid>] [--to-uid <uid>] [--depth <n>]',
   'tool.usage.cypher': 'Usage: gitnexus cypher <cypher_query>',
   'tool.warn.unknownKind':
     "--kind '{{kind}}' is not a known symbol kind (e.g. Function, Class, Method); it will not narrow the result.",
@@ -138,18 +138,27 @@ export const en = {
     'Diff touched {{files}} file(s) but no indexed symbols overlap those hunks — not a clean tree.',
   'tool.detectChanges.partial':
     'PARTIAL RESULT: changed-symbol or process mapping is incomplete. Do not read this as a clean pre-commit check.',
+  'tool.detectChanges.partialCheck':
+    'PARTIAL RESULT: change analysis is incomplete. Do not read this as a clean pre-commit check.',
+  'tool.detectChanges.keywordCoverage': 'Call compatibility check incomplete: {{examples}}',
   'tool.detectChanges.unmappedSource':
     'No symbols mapped for changed source files: {{files}}. Rebuild the index and inspect the diff; retry alone may not resolve missing or out-of-range symbols.',
   'tool.detectChanges.truncated':
-    'LISTING CAPPED: the changed-symbol list was capped, so it does not name every changed symbol. The counts and risk level still cover all of them.',
+    'LISTING CAPPED: one or more result lists were shortened. Counts include all observed results.',
   // The reassurance above is only true on its own. When the run also degraded,
   // `changed_count` was summed from the batches that SUCCEEDED, so it is a floor.
   'tool.detectChanges.truncatedDegraded':
-    'LISTING CAPPED: the changed-symbol list was capped. The run also degraded, so the counts are a lower bound, not a total.',
+    'LISTING CAPPED: one or more result lists were shortened. The run was incomplete, so the counts are a lower bound.',
   'tool.detectChanges.changesSummary': 'Changes: {{files}} files, {{symbols}} symbols',
   'tool.detectChanges.affectedProcesses': 'Affected processes: {{count}}',
   'tool.detectChanges.riskLevel': 'Risk level: {{risk}}',
   'tool.detectChanges.unknownRisk': 'unknown',
+  'tool.detectChanges.docSections': 'Documentation sections changed: {{count}}',
+  'tool.detectChanges.indexedHeadings':
+    'This review uses indexed Markdown headings. If you added or moved headings since indexing, run gitnexus analyze --index-only and repeat the review.',
+  'tool.detectChanges.incompatibleCalls': 'Incompatible calls:',
+  'tool.detectChanges.removedKeyword':
+    '  {{file}}:{{line}} — {{name}} no longer accepts keyword {{keyword}}',
   'tool.detectChanges.changedSymbols': 'Changed symbols:',
   'tool.detectChanges.overflowMore': '... and {{count}} more',
   'tool.detectChanges.affectedExecutionFlows': 'Affected execution flows:',
@@ -251,7 +260,7 @@ export const en = {
     '360-degree view of a code symbol: callers, callees, processes',
   'help.command.impact.description': 'Blast radius analysis: what breaks if you change a symbol',
   'help.command.trace.description':
-    'Find the shortest directed path between two symbols (call + class-member edges)',
+    'Find the shortest directed path between two symbols (call + class-member edges); each endpoint takes a name or its --from-uid/--to-uid (a lone name always fills from)',
   'help.command.cypher.description': 'Execute raw Cypher query against the knowledge graph',
   'help.command.detectChanges.description':
     'Map git diff hunks to indexed symbols and affected execution flows',
@@ -283,6 +292,8 @@ export const en = {
     'Drop existing embeddings on rebuild. By default, an `analyze` without `--embeddings` preserves any embeddings already present in the index.',
   'help.option.analyze.skills':
     'Generate repo-specific skill files from detected communities (no-op when --index-only is also set).',
+  'help.option.analyze.instructionFile':
+    'Update only the selected instruction file (AGENTS.md or CLAUDE.md)',
   'help.option.analyze.skipAgentsMd':
     'Skip updating the gitnexus section in AGENTS.md and CLAUDE.md. Does not skip standard skills in .claude/skills or .agents/skills; use --skip-skills for those. Community skills from --skills are unaffected.',
   'help.option.analyze.noStats': 'Omit volatile file/symbol counts from AGENTS.md and CLAUDE.md',
@@ -311,6 +322,8 @@ export const en = {
     'LadybugDB WAL auto-checkpoint threshold in bytes during analyze (integer >= -1; default: 67108864 = 64 MiB; -1 keeps Ladybug stock ~16 MiB).',
   'help.option.analyze.memoryBudget':
     'Main-thread V8 heap size in MB for analyze (integer >= 200). Re-runs analyze with exactly this heap, overriding the RAM/cgroup auto-sizer and any --max-old-space-size pin; parse workers keep their own heap caps.',
+  'help.option.analyze.resourceBudget':
+    'Total analysis resource budget in MiB, including native pools, workers, model and supervisor.',
   'help.option.analyze.workers':
     'Parse worker pool size (>=1). Default: cores-1 capped at 16, auto-sized to the repo.',
   'help.option.analyze.maxProcesses':
@@ -363,6 +376,8 @@ export const en = {
   'help.option.wiki.retries': 'Max LLM retry attempts per request (default: 3)',
   'help.option.wiki.maxCompletionTokens':
     'Max completion tokens for each LLM request (default: 16384)',
+  'help.option.wiki.contextWindow':
+    'Model context window in tokens; wiki prompts are trimmed to fit (default: 128000)',
   'help.option.wiki.allowInsecureConnection':
     'Allow exact host(s) for http:// LLM base URLs (comma-separated; HTTPS is preferred)',
   'help.option.wiki.gist': 'Publish wiki as a public GitHub Gist after generation',

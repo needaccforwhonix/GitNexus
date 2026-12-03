@@ -17,8 +17,10 @@
  * generalization plan.
  */
 
+import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type {
   DefId,
+  NameClaimResult,
   ParameterTypeClass,
   ParsedFile,
   Reference,
@@ -31,7 +33,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
-import type { ScopeResolver } from '../contract/scope-resolver.js';
+import type { ScopeResolver, UnqualifiedCallResolution } from '../contract/scope-resolver.js';
 import {
   callSuppressionIdentities,
   providerCallOutcome,
@@ -95,6 +97,10 @@ export function emitFreeCallFallback(
     /** When true, a constructor-form site's edge gets ` (constructor)`
      *  appended to its reason. See `ScopeResolver.markConstructionSites`. */
     readonly markConstructionSites?: boolean;
+    /** When true, a free call whose name binds exactly one class constructs
+     *  it (`Plain(1)`) and links like a constructor-form site. From
+     *  `ScopeResolver.constructionSyntax.bare`. */
+    readonly bareCallConstructs?: boolean;
     readonly isFileLocalDef?: (def: SymbolDefinition) => boolean;
     readonly isCallableVisibleFromCaller?: ScopeResolver['isCallableVisibleFromCaller'];
     /** Whether a type named through a written qualifier (`ns.Type{}`) is
@@ -118,7 +124,10 @@ export function emitFreeCallFallback(
     /** Module-qualified free-call resolver (#2730) — see
      *  `ScopeResolver.resolveQualifiedFreeCall`. */
     readonly resolveQualifiedFreeCall?: ScopeResolver['resolveQualifiedFreeCall'];
+    /** Mirrors `ScopeResolver.qualifiedFreeCallOutranksNameClaim`. */
+    readonly qualifiedFreeCallOutranksNameClaim?: boolean;
     readonly resolveUnqualifiedCall?: ScopeResolver['resolveUnqualifiedCall'];
+    readonly resolveConstructorCall?: ScopeResolver['resolveConstructorCall'];
     readonly selectedCalls?: Map<string, SymbolDefinition | null>;
     readonly onSelectedCall?: (key: string, definition: SymbolDefinition | null) => void;
     readonly conversionRankFn?: ConversionRankFn;
@@ -269,11 +278,28 @@ export function emitFreeCallFallback(
       const lookupOptions = {
         position: site.atRange,
         purpose: 'value' as const,
+        callee: true,
       };
       const nameClaim = lookupNameClaim(site.inScope, site.name, scopes, lookupOptions);
       const strictClaim = hasExplicitNameClaim(nameClaim, site.name);
+      const qualifier =
+        site.callForm === 'constructor' ? site.rawQualifiedName?.split(/[.:]/, 1)[0] : undefined;
+      let qualifierClaim: NameClaimResult | undefined;
+      if (qualifier && qualifier !== site.rawQualifiedName) {
+        qualifierClaim =
+          qualifier === site.name
+            ? nameClaim
+            : lookupNameClaim(site.inScope, qualifier, scopes, lookupOptions);
+      }
+      // The first Widget in Widget.Widget is a namespace. Resolve its member
+      // from that import even when the simple-name lookup also found the namespace.
+      const namespaceConstructor =
+        qualifierClaim?.status === 'resolved' &&
+        qualifierClaim.imports.some((edge) => edge.kind === 'namespace') &&
+        (qualifierClaim.scope?.kind !== 'Module' || qualifier === site.name);
       const blocksCall =
         strictClaim &&
+        !namespaceConstructor &&
         (nameClaim.status === 'blocked' ||
           (nameClaim.status === 'resolved' &&
             !nameClaim.bindings.some(
@@ -285,7 +311,17 @@ export function emitFreeCallFallback(
                 b.def.type === 'Struct' ||
                 b.def.type === 'Record',
             )));
-      if (blocksCall) {
+      // Opt-in (`qualifiedFreeCallOutranksNameClaim`): a module-qualified free call
+      // (`mod::fn()`) names its module explicitly, so the path is evidence the lexical name
+      // claim is not. The hook then runs before the block, and a defined hit bypasses it.
+      // Without the opt-in the hook runs later, exactly where it always has.
+      const qualifiedFnDef =
+        options.qualifiedFreeCallOutranksNameClaim === true &&
+        options.resolveQualifiedFreeCall !== undefined &&
+        site.rawQualifiedName !== undefined
+          ? options.resolveQualifiedFreeCall(site, parsed, scopes, workspaceIndex, allFilePaths())
+          : undefined;
+      if (blocksCall && qualifiedFnDef === undefined) {
         options.recordSourceBinding?.(site, {
           status: 'blocked',
           targetDefIds: [],
@@ -323,41 +359,7 @@ export function emitFreeCallFallback(
       // Language visibility vetoes the constructed TYPE (Class/Struct), not a
       // Constructor child — Go refuses any `qualifiedName` containing `.`.
       let globalFallbackVetoTarget: SymbolDefinition | undefined;
-      if (site.callForm !== 'constructor' && site.rawQualifiedName === undefined) {
-        const resolution = options.resolveUnqualifiedCall?.(site, scopes, model);
-        if (resolution !== undefined && resolution.kind !== 'resolved') {
-          options.selectedCalls?.set(selectedCallKey(parsed.filePath, site.atRange), null);
-          options.onSelectedCall?.(selectedCallKey(parsed.filePath, site.atRange), null);
-          options.recordSourceBinding?.(site, {
-            status:
-              resolution.kind === 'ambiguous'
-                ? 'ambiguous'
-                : resolution.kind === 'inapplicable'
-                  ? 'blocked'
-                  : 'unresolved',
-            targetDefIds: resolution.candidateIds,
-            basis:
-              resolution.kind === 'ambiguous'
-                ? 'member-lookup-ambiguous'
-                : `overload-${resolution.kind}`,
-          });
-          options.recordResolutionOutcome?.(
-            providerCallOutcome(
-              resolution,
-              site,
-              parsed.filePath,
-              'free-call-fallback',
-              outcomeContext,
-            ),
-          );
-          handledSites.add(siteKey(parsed.filePath, site));
-          continue;
-        }
-        if (resolution?.kind === 'resolved') {
-          fnDef = resolution.definition;
-          fnDefFromProvider = true;
-        }
-      }
+      let resolution: UnqualifiedCallResolution | undefined;
       if (site.callForm === 'constructor') {
         // `ns.Type{}` names its type through a namespace import: a type the
         // language will not let that qualifier reach is not found, rather than
@@ -373,18 +375,51 @@ export function emitFreeCallFallback(
         // was imported is precise — C++ `#include "user.h"` and Rust
         // `use`/`pub use` often mint no lexical class binding. An
         // imported sibling file of a different name is not evidence.
-        let classDef = resolveInheritanceBaseInScope(
-          site.inScope,
-          site.name,
-          scopes,
-          site.rawQualifiedName,
-          undefined,
-          {
-            ...classLookupOptions,
-            uniqueQualifiedNameFallback: site.rawQualifiedName !== undefined,
-          },
-        );
-        if (classDef === undefined) {
+        // A local namespace import shadows a module import with the same name.
+        const separator = site.rawQualifiedName?.lastIndexOf('.') ?? -1;
+        const publications =
+          separator > 0 && site.rawQualifiedName
+            ? declaredNamespaceValue(
+                site.rawQualifiedName.slice(0, separator),
+                site.name,
+                site.inScope,
+                scopes,
+                site.atRange,
+              )
+            : undefined;
+        const declared =
+          publications?.size === 1 ? publications.values().next().value?.def : undefined;
+        if (publications !== undefined && declared?.type !== 'Class') {
+          options.recordSourceBinding?.(site, {
+            status: publications && publications.size > 1 ? 'ambiguous' : 'blocked',
+            targetDefIds: publications && publications.size > 1 ? [...publications.keys()] : [],
+            basis: 'namespace-member',
+          });
+          handledSites.add(siteKey(parsed.filePath, site));
+          continue;
+        }
+        let classDef =
+          declared ??
+          (namespaceConstructor && site.rawQualifiedName
+            ? findClassBindingInScope(
+                site.inScope,
+                site.rawQualifiedName,
+                scopes,
+                undefined,
+                classLookupOptions,
+              )
+            : resolveInheritanceBaseInScope(
+                site.inScope,
+                site.name,
+                scopes,
+                site.rawQualifiedName,
+                undefined,
+                {
+                  ...classLookupOptions,
+                  uniqueQualifiedNameFallback: site.rawQualifiedName !== undefined,
+                },
+              ));
+        if (classDef === undefined && !namespaceConstructor) {
           classDef =
             findClassBindingInScope(site.inScope, site.name, scopes, undefined, {
               ...classLookupOptions,
@@ -397,7 +432,9 @@ export function emitFreeCallFallback(
             classDef !== undefined &&
             classDef.type !== 'Interface' &&
             site.rawQualifiedName === undefined &&
-            !isClassFileImportGrounded(site.inScope, classDef, scopes, site.name)
+            (scopes.nameFallbackFiles?.has(parsed.filePath) === false ||
+              scopes.nameFallbackFiles?.has(classDef.filePath) === false ||
+              !isClassFileImportGrounded(site.inScope, classDef, scopes, site.name))
           ) {
             fnDefFromGlobalNameFallback = true;
             globalFallbackVetoTarget = classDef;
@@ -409,11 +446,55 @@ export function emitFreeCallFallback(
           // when one exists (else the Class). Languages that model the call
           // as a reference to the type itself opt into
           // `constructorCallTargetsClass` and always link to the Class.
-          fnDef =
-            options.constructorCallTargetsClass === true
-              ? classDef
-              : pickConstructorOrClass(classDef, workspaceIndex, scopes, site.arity);
+          if (options.constructorCallTargetsClass) {
+            fnDef = classDef;
+          } else {
+            const constructors = explicitConstructors(classDef, workspaceIndex, scopes);
+            if (constructors.length > 0)
+              resolution = options.resolveConstructorCall?.(
+                classDef,
+                constructors,
+                site,
+                scopes,
+                model,
+              );
+            if (!resolution) fnDef = pickConstructorOrClass(classDef, constructors, site.arity);
+          }
         }
+      } else if (site.rawQualifiedName === undefined) {
+        resolution = options.resolveUnqualifiedCall?.(site, scopes, model);
+      }
+      if (resolution?.kind === 'resolved' || resolution?.kind === 'implementation') {
+        fnDef = resolution.definition;
+        fnDefFromProvider = true;
+      } else if (resolution !== undefined) {
+        const key = selectedCallKey(parsed.filePath, site.atRange);
+        options.selectedCalls?.set(key, null);
+        options.onSelectedCall?.(key, null);
+        options.recordSourceBinding?.(site, {
+          status:
+            resolution.kind === 'ambiguous'
+              ? 'ambiguous'
+              : resolution.kind === 'inapplicable'
+                ? 'blocked'
+                : 'unresolved',
+          targetDefIds: resolution.candidateIds,
+          basis:
+            resolution.kind === 'ambiguous'
+              ? 'member-lookup-ambiguous'
+              : `overload-${resolution.kind}`,
+        });
+        options.recordResolutionOutcome?.(
+          providerCallOutcome(
+            resolution,
+            site,
+            parsed.filePath,
+            'free-call-fallback',
+            outcomeContext,
+          ),
+        );
+        handledSites.add(siteKey(parsed.filePath, site));
+        continue;
       }
       // Module-qualified free call (`mod::fn()`): the source named the module
       // explicitly, so that path outranks every lexical tier below — otherwise
@@ -421,19 +502,24 @@ export function emitFreeCallFallback(
       // the caller's own file and emits a self-loop instead of the real
       // cross-module edge (#2730). Only fires when the language populated
       // `rawQualifiedName` AND provides the hook; `undefined` falls through to
-      // the unchanged chain, so this tier is strictly additive.
-      if (
-        fnDef === undefined &&
-        options.resolveQualifiedFreeCall !== undefined &&
-        site.rawQualifiedName !== undefined
-      ) {
-        fnDef = options.resolveQualifiedFreeCall(
-          site,
-          parsed,
-          scopes,
-          workspaceIndex,
-          allFilePaths(),
-        );
+      // the unchanged chain, so this tier is strictly additive. With the
+      // `qualifiedFreeCallOutranksNameClaim` opt-in the hook was resolved above, before the
+      // name-claim block, so that a hit also outranks a lexical name claim.
+      if (fnDef === undefined) {
+        if (options.qualifiedFreeCallOutranksNameClaim === true) {
+          fnDef = qualifiedFnDef;
+        } else if (
+          options.resolveQualifiedFreeCall !== undefined &&
+          site.rawQualifiedName !== undefined
+        ) {
+          fnDef = options.resolveQualifiedFreeCall(
+            site,
+            parsed,
+            scopes,
+            workspaceIndex,
+            allFilePaths(),
+          );
+        }
       }
       // Implicit-this overload narrowing: an unqualified call inside
       // a method body might be calling a sibling overload on the
@@ -751,6 +837,30 @@ export function emitFreeCallFallback(
           }
         }
       }
+      // Bare-call construction (`Plain(1)`): no callable answers the name, and
+      // every binding of it is one class, so the call constructs it. A value
+      // sharing the name (`Plain = 1` from another star import) leaves it open.
+      if (fnDef === undefined && options.bareCallConstructs === true) {
+        const [cls, ...others] = classBindingsOf(nameClaim.bindings);
+        if (
+          cls !== undefined &&
+          others.length === 0 &&
+          nameClaim.bindings.every((binding) => binding.def.nodeId === cls.nodeId)
+        ) {
+          writtenDefinition = cls;
+          // Drop the callable lookup's empty list, which would otherwise record
+          // the site as an incompatible free call.
+          sourceCandidates = undefined;
+          fnDef =
+            options.constructorCallTargetsClass === true
+              ? writtenDefinition
+              : pickConstructorOrClass(
+                  writtenDefinition,
+                  explicitConstructors(writtenDefinition, workspaceIndex, scopes),
+                  site.arity,
+                );
+        }
+      }
       // Name-guess tier: pickUniqueGlobalCallable consults no import context —
       // it resolves to any globally-unique callable. Same-package calls are
       // usually caught by nearest-scope lookup before reaching here, so what
@@ -785,6 +895,7 @@ export function emitFreeCallFallback(
           options.conversionRankFn,
           scopeDefsCache,
           options.conversionOnlyArgTypePrefixes,
+          scopes.nameFallbackFiles,
         );
         fnDefFromGlobalNameFallback = fnDef !== undefined;
         if (fnDef !== undefined) globalFallbackVetoTarget = fnDef;
@@ -805,7 +916,11 @@ export function emitFreeCallFallback(
               imported.localName === site.name,
           );
         if (
+          scopes.nameFallbackFiles?.has(parsed.filePath) === false ||
+          scopes.nameFallbackFiles?.has(vetoCandidate.filePath) === false ||
           importsPrivateDeclaration ||
+          // Re-exports publish names without binding them in the barrel.
+          scopes.moduleExports?.isReexported(parsed.filePath, site.name) ||
           options.isGlobalNameFallbackPlausible?.({
             callerParsed: parsed,
             candidate: vetoCandidate,
@@ -839,18 +954,7 @@ export function emitFreeCallFallback(
         // A class called with ordinary call syntax still names its type, even
         // when no constructor method exists for a runtime CALLS edge.
         if (options.recordSourceBinding !== undefined) {
-          const classes = [
-            ...new Map(
-              nameClaim.bindings
-                .filter(
-                  (binding) =>
-                    binding.def.type === 'Class' ||
-                    binding.def.type === 'Struct' ||
-                    binding.def.type === 'Record',
-                )
-                .map((binding) => [binding.def.nodeId, binding.def]),
-            ).values(),
-          ];
+          const classes = classBindingsOf(nameClaim.bindings);
           if (classes.length === 1)
             options.recordSourceBinding(
               site,
@@ -905,7 +1009,13 @@ export function emitFreeCallFallback(
       }
       // Observe the source declaration BEFORE constructor retargeting, caller
       // mapping and edge collapse can discard or change its identity.
-      if (options.recordSourceBinding !== undefined) {
+      if (resolution?.kind === 'implementation') {
+        options.recordSourceBinding?.(site, {
+          status: 'unresolved',
+          targetDefIds: resolution.candidateIds,
+          basis: 'overload-unknown',
+        });
+      } else if (options.recordSourceBinding !== undefined) {
         const sourceDef = writtenDefinition ?? fnDef;
         const candidateIds = [
           ...new Set(sourceCandidates?.map((candidate) => candidate.nodeId) ?? [sourceDef.nodeId]),
@@ -957,8 +1067,13 @@ export function emitFreeCallFallback(
         site.atRange,
       );
       const tgtGraphId = resolveDefGraphId(fnDef.filePath, fnDef, nodeLookup);
-      options.selectedCalls?.set(selectedCallKey(parsed.filePath, site.atRange), fnDef);
-      options.onSelectedCall?.(selectedCallKey(parsed.filePath, site.atRange), fnDef);
+      if (options.selectedCalls || options.onSelectedCall) {
+        const returnSource =
+          resolution?.kind === 'implementation' ? (resolution.commonReturnSource ?? null) : fnDef;
+        const callKey = selectedCallKey(parsed.filePath, site.atRange);
+        options.selectedCalls?.set(callKey, returnSource);
+        options.onSelectedCall?.(callKey, returnSource);
+      }
       if (fnDefFromProvider) {
         handledSites.add(siteKey(parsed.filePath, site));
         options.recordResolutionOutcome?.(
@@ -1078,6 +1193,22 @@ export function constructionSiteReason(
     : base;
 }
 
+/** The distinct class-like definitions among a name claim's bindings. */
+function classBindingsOf(bindings: NameClaimResult['bindings']): SymbolDefinition[] {
+  return [
+    ...new Map(
+      bindings
+        .filter(
+          (binding) =>
+            binding.def.type === 'Class' ||
+            binding.def.type === 'Struct' ||
+            binding.def.type === 'Record',
+        )
+        .map((binding) => [binding.def.nodeId, binding.def]),
+    ).values(),
+  ];
+}
+
 function siteKey(
   filePath: string,
   site: {
@@ -1167,9 +1298,25 @@ function recordSuppressedOutcome(
 export function buildGlobalCallableIndex(
   scopes: ScopeResolutionIndexes,
 ): ReadonlyMap<string, readonly SymbolDefinition[]> {
+  return indexFallbackDefsBySimpleName(
+    scopes,
+    (type) => type === 'Function' || type === 'Method' || type === 'Constructor',
+  );
+}
+
+/**
+ * Shared body of the two global name indexes: one pass over
+ * `scopes.defs.byId` in insertion order, restricted to the pass's
+ * name-fallback files and keyed by the last `.`-segment of `qualifiedName`.
+ */
+function indexFallbackDefsBySimpleName(
+  scopes: ScopeResolutionIndexes,
+  acceptsType: (type: SymbolDefinition['type']) => boolean,
+): ReadonlyMap<string, readonly SymbolDefinition[]> {
   const out = new Map<string, SymbolDefinition[]>();
   for (const def of scopes.defs.byId.values()) {
-    if (def.type !== 'Function' && def.type !== 'Method' && def.type !== 'Constructor') continue;
+    if (!acceptsType(def.type)) continue;
+    if (scopes.nameFallbackFiles?.has(def.filePath) === false) continue;
     const qualified = def.qualifiedName;
     if (qualified === undefined || qualified.length === 0) continue;
     const dot = qualified.lastIndexOf('.');
@@ -1207,18 +1354,10 @@ export function buildGlobalCallableIndex(
 export function buildGlobalClassIndex(
   scopes: ScopeResolutionIndexes,
 ): ReadonlyMap<string, readonly SymbolDefinition[]> {
-  const out = new Map<string, SymbolDefinition[]>();
-  for (const def of scopes.defs.byId.values()) {
-    if (def.type !== 'Class' && def.type !== 'Struct' && def.type !== 'Interface') continue;
-    const qualified = def.qualifiedName;
-    if (qualified === undefined || qualified.length === 0) continue;
-    const dot = qualified.lastIndexOf('.');
-    const simple = dot === -1 ? qualified : qualified.slice(dot + 1);
-    const bucket = out.get(simple);
-    if (bucket) bucket.push(def);
-    else out.set(simple, [def]);
-  }
-  return out;
+  return indexFallbackDefsBySimpleName(
+    scopes,
+    (type) => type === 'Class' || type === 'Struct' || type === 'Interface',
+  );
 }
 
 /**
@@ -1240,6 +1379,8 @@ export function pickUniqueGlobalCallable(
   conversionRankFn?: ConversionRankFn,
   scopeDefsCache?: Map<string, readonly SymbolDefinition[]>,
   conversionOnlyArgTypePrefixes?: readonly string[],
+  /** Restrict the model-side fallback to the same files as the prebuilt scope index. */
+  nameFallbackFiles?: ReadonlySet<string>,
 ): SymbolDefinition | undefined {
   // The scope-index candidate list is a pure function of (name, callerFilePath):
   // the same-name bucket is fixed for the pass, the file-local filter depends
@@ -1310,6 +1451,7 @@ export function pickUniqueGlobalCallable(
   const seen = new Set<string>();
   const push = (pool: readonly SymbolDefinition[]): void => {
     for (const def of pool) {
+      if (nameFallbackFiles?.has(def.filePath) === false) continue;
       // Apply the same file-local linkage filter as Phase 1 —
       // cross-file static defs must never leak through the
       // SemanticModel fallback path.
@@ -1380,32 +1522,32 @@ function logicalCallableKey(def: SymbolDefinition): string {
   ].join('\0');
 }
 
-/** For a constructor call `new X(...)`, return the X class's explicit
- *  Constructor def (by walking the class scope's ownedDefs) or the
- *  Class def itself when no explicit Constructor exists. Matches
- *  legacy behavior — tests assert targetLabel === 'Class' for implicit
- *  ctors and targetLabel === 'Constructor' for explicit ones. */
-function pickConstructorOrClass(
+function explicitConstructors(
   classDef: SymbolDefinition,
   workspaceIndex: WorkspaceResolutionIndex,
-  scopes?: ScopeResolutionIndexes,
-  callArity?: number,
-): SymbolDefinition {
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition[] {
   const classScope = workspaceIndex.classScopeByDefId.get(classDef.nodeId);
-  if (classScope === undefined) return classDef;
+  if (classScope === undefined) return [];
   const ctors: SymbolDefinition[] = [];
   for (const def of classScope.ownedDefs) {
     if (def.type === 'Constructor') ctors.push(def);
   }
-  if (scopes !== undefined) {
-    for (const childId of scopes.scopeTree.getChildren(classScope.id)) {
-      const childScope = scopes.scopeTree.getScope(childId);
-      if (childScope === undefined || childScope.kind === 'Class') continue;
-      for (const def of childScope.ownedDefs) {
-        if (def.type === 'Constructor') ctors.push(def);
-      }
+  for (const childId of scopes.scopeTree.getChildren(classScope.id)) {
+    const childScope = scopes.scopeTree.getScope(childId);
+    if (childScope === undefined || childScope.kind === 'Class') continue;
+    for (const def of childScope.ownedDefs) {
+      if (def.type === 'Constructor') ctors.push(def);
     }
   }
+  return ctors;
+}
+
+function pickConstructorOrClass(
+  classDef: SymbolDefinition,
+  ctors: readonly SymbolDefinition[],
+  callArity?: number,
+): SymbolDefinition {
   if (ctors.length === 0) return classDef;
   if (callArity !== undefined) {
     const narrowed = narrowByArity(ctors, callArity);

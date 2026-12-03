@@ -5,6 +5,16 @@ import path from 'node:path';
 import { createWatchIgnorePredicate } from '../../src/config/ignore-service.js';
 import { isRelevantWatchPath, resolveWatchOptions } from '../../src/cli/analyze-watch.js';
 import * as git from '../../src/storage/git.js';
+import {
+  analysisMayEmbed,
+  resolveHostAnalysisResources,
+} from '../../src/core/analysis-host-resources.js';
+
+vi.mock('../../src/core/analysis-host-resources.js', () => ({
+  analysisMayEmbed: vi.fn(async () => false),
+  analysisSupervisorReservation: () => 192 * 1024 ** 2,
+  resolveHostAnalysisResources: vi.fn(() => ({ mainHeapMb: 512 })),
+}));
 
 vi.mock('../../src/storage/git.js', () => ({
   getCoreExcludesFilePath: vi.fn(),
@@ -24,6 +34,25 @@ afterEach(async () => {
 });
 
 describe('watch path selection', () => {
+  it('admits the requested family budget and pending embeddings for watch refreshes', async () => {
+    vi.mocked(analysisMayEmbed).mockResolvedValueOnce(true);
+    const baseline = { maxFileSize: undefined, workerTimeout: undefined, verbose: undefined };
+    const result = await resolveWatchOptions(
+      repoPath,
+      { resourceBudget: '4096', workers: '2', branch: 'feature' },
+      baseline,
+    );
+    expect(analysisMayEmbed).toHaveBeenLastCalledWith(repoPath, { branch: 'feature' });
+    expect(resolveHostAnalysisResources).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        totalMb: 4096,
+        workers: 2,
+        includeEmbeddings: true,
+        mainHeapMb: expect.any(Number),
+      }),
+    );
+    expect(result).toMatchObject({ graphPublication: 'auto', resources: { mainHeapMb: 512 } });
+  });
   it('forwards and removes route configuration on subsequent refreshes', async () => {
     const aliases = [{ importPath: 'example.com/core', type: 'Engine', framework: 'gin' }];
     const baseline = { maxFileSize: undefined, workerTimeout: undefined, verbose: undefined };
@@ -114,6 +143,33 @@ describe('watch path selection', () => {
     expect(ignored(path.join(repoPath, 'generated', 'keep.ts'))).toBe(false);
     expect(ignored(path.join(repoPath, 'src', 'keep.ts'))).toBe(false);
     expect(ignored(path.resolve(repoPath, '..', 'outside.ts'))).toBe(true);
+  });
+
+  it('respects nested gitignore scope and GitNexus overrides', async () => {
+    await fs.mkdir(path.join(repoPath, 'pkg'));
+    await fs.writeFile(path.join(repoPath, '.gitignore'), '*.tmp.ts\n');
+    await fs.writeFile(
+      path.join(repoPath, 'pkg', '.gitignore'),
+      '!*.tmp.ts\nblocked.ts\noverridden.ts\n!node_modules/\n',
+    );
+    await fs.writeFile(
+      path.join(repoPath, '.gitnexusignore'),
+      'pkg/excluded.tmp.ts\n!pkg/overridden.ts\n',
+    );
+
+    const ignore = await createWatchIgnorePredicate(repoPath, { noGitignore: false });
+    expect(ignore('pkg/keep.tmp.ts')).toBe(false);
+    expect(ignore('pkg/excluded.tmp.ts')).toBe(true);
+    expect(ignore('other/keep.tmp.ts')).toBe(true);
+    expect(ignore('pkg/blocked.ts')).toBe(true);
+    expect(ignore('other/blocked.ts')).toBe(false);
+    expect(ignore('pkg/overridden.ts')).toBe(false);
+    expect(ignore('pkg/node_modules', true)).toBe(true);
+
+    const ignoreWithoutGit = await createWatchIgnorePredicate(repoPath, { noGitignore: true });
+    expect(ignoreWithoutGit('pkg/blocked.ts')).toBe(false);
+    expect(ignoreWithoutGit('other/keep.tmp.ts')).toBe(false);
+    expect(ignoreWithoutGit('pkg/excluded.tmp.ts')).toBe(true);
   });
 
   it('does not partially mutate environment state when a reloaded config is invalid', async () => {

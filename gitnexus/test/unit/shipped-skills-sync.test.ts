@@ -114,16 +114,19 @@ describe.each(STANDARD_SKILL_NAMES)('standard skill distribution for %s', (name)
 });
 
 describe('intended standard-skill improvements stay in every applicable copy', () => {
-  it('ships byte-identical refactoring guidance in every distribution', () => {
-    const canonical = fs.readFileSync(
-      path.join(REPO_ROOT, '.claude', 'skills', 'gitnexus-refactoring', 'SKILL.md'),
-    );
-    const copies = standardSkillCopies('gitnexus-refactoring');
-    expect(copies).toHaveLength(4);
-    for (const file of copies) {
-      expect(fs.readFileSync(file).equals(canonical), file).toBe(true);
-    }
-  });
+  it.each(['gitnexus-refactoring', 'gitnexus-impact-analysis'] as const)(
+    'ships byte-identical %s guidance in every distribution',
+    (name) => {
+      const canonical = fs.readFileSync(
+        path.join(REPO_ROOT, '.claude', 'skills', name, 'SKILL.md'),
+      );
+      const copies = standardSkillCopies(name);
+      expect(copies).toHaveLength(4);
+      for (const file of copies) {
+        expect(fs.readFileSync(file).equals(canonical), file).toBe(true);
+      }
+    },
+  );
 
   it('documents the PDG analyze flag in every CLI copy', () => {
     for (const file of standardSkillCopies('gitnexus-cli')) {
@@ -169,11 +172,14 @@ describe('intended standard-skill improvements stay in every applicable copy', (
   // This assertion exists because its absence let real drift ship: the canonical
   // `.claude/` copy lost the UNKNOWN block while the plugin mirror kept it, and
   // this suite passed 54/54 with the two copies contradicting each other. The
-  // byte-identical checks do not cover impact-analysis, so a fragment
-  // that is not listed here is a fragment nothing protects.
+  // byte-identical check above preserves the guidance across distributions.
+  // Keep these assertions to pin the policy all copies must carry.
   it('keeps the UNKNOWN-risk guidance in every impact-analysis copy', () => {
     const required = [
-      '| **Zero callers found**         | **UNKNOWN** |',
+      '| UNKNOWN | Empty upstream walk',
+      '| MEDIUM | 5–14 |',
+      '| HIGH | 15–199 |',
+      '| CRITICAL | 200 or more |',
       '`UNKNOWN` is not a low rung on this scale',
       'Confirm with a text search before',
     ];
@@ -209,10 +215,11 @@ describe('intended standard-skill improvements stay in every applicable copy', (
   // line), so the fragments here are the parts every copy shares.
   it('keeps the partial/truncated degradation guidance in every impact-analysis copy', () => {
     const required = [
-      '`partial: true` (a graph query failed) or `truncated: true` (the changed-symbol',
-      'listing was capped)',
-      'a zero there means unseen, not unaffected.',
-      'tick the pre-commit check.',
+      '`partial: true`',
+      '`truncated: true`',
+      '`unmapped_files`',
+      '`incompatible_call_skips`',
+      'investigate incomplete coverage before committing.',
     ];
     const copies = standardSkillCopies('gitnexus-impact-analysis');
     // Guard the guard: an empty copy list would make the loop below vacuous.
